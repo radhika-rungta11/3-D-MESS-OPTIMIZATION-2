@@ -1,6 +1,6 @@
 UV VERIFICATION REPORT
 ==================================================
- 
+  
 SOURCE: USDZ mesh (correct UV + texture pair)
 
   Vertices:       12,502
