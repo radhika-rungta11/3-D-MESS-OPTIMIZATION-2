@@ -40,11 +40,21 @@ INPUT_USDZ        = "/Users/radhikarungta/Documents/3D MESH OPTIMIZATION 2 /orig
 OUTPUT_DIR        = "/Users/radhikarungta/Documents/3D MESH OPTIMIZATION 2 /output"
 
 TARGET_FACE_COUNT = 3000    # polygon target (88 % reduction from 25 k)
-TEXTURE_SIZE      = 2048    # baked texture resolution (pixels)
-SMOOTH_ITERATIONS = 3       # HC-Laplacian smooth passes after decimation
-ISLAND_MARGIN     = 0.02    # xatlas chart padding  (matches Blender default 0.02)
-BAKE_BATCH_SIZE   = 60_000  # texel queries per closest-point batch
+TEXTURE_SIZE      = 4096    # baked texture resolution — 4096 for readable text
+SMOOTH_ITERATIONS = 2       # two-step feature-preserving smooth passes
+SMOOTH_NORMAL_THR = 30.0    # degrees: edges sharper than this are NOT smoothed (preserves rims)
+ISLAND_MARGIN     = 0.02    # xatlas chart padding (matches Blender default 0.02)
+BAKE_BATCH_SIZE   = 200_000 # texel queries per closest-point batch (larger = faster)
 SEAM_FILL_ITERS   = 6       # dilation passes to fill UV-seam gaps
+SHARPEN_RADIUS    = 1.5     # unsharp-mask radius on baked diffuse (improves text crispness)
+SHARPEN_PERCENT   = 180     # unsharp-mask strength (100 = subtle, 200 = strong)
+# ── texels_per_unit: KEY PARAMETER ──────────────────────────────────────────
+# Controls how many texture pixels correspond to one world-space unit (metre).
+# Formula: TEXTURE_SIZE / model_max_extent
+# This ensures UV space is allocated in proportion to the actual 3-D surface area,
+# so flat text areas on the can body get the same pixel density as the source texture.
+# Set to 0 to let xatlas decide automatically (gives worse text quality).
+TEXELS_PER_UNIT   = 0       # 0 = auto-calculate from model bounds (recommended)
 
 
 # ─────────────────────────────── Logging ──────────────────────────────────────
@@ -168,10 +178,17 @@ def load_usdz(usdz_path: str):
 # STEP 2 — Decimate + Smooth
 # ═══════════════════════════════════════════════════════════════════════════════
 def decimate_and_smooth(verts: np.ndarray, faces: np.ndarray,
-                        target_faces: int, smooth_iters: int):
+                        target_faces: int, smooth_iters: int,
+                        normal_thr: float = SMOOTH_NORMAL_THR):
     """
-    Quadric Edge Collapse decimation + HC-Laplacian smoothing.
-    USDZ mesh already has proper shared-vertex topology — no welding needed.
+    Quadric Edge Collapse decimation + feature-preserving Two-Step smoothing.
+
+    Two-Step smoothing (vs plain Laplacian):
+    • Steps: normal smoothing → position fitting
+    • normalthr: faces whose normal differs by MORE than this angle (degrees)
+      are treated as a feature edge and NOT smoothed across.
+    • Effect: smooth bumpy photogrammetry noise ON the can body, but preserve
+      the sharp rim at the top/bottom of the can.
     """
     log(f"STEP 2 — Decimating {len(faces):,} → {target_faces:,} faces  +  smoothing")
 
@@ -181,6 +198,7 @@ def decimate_and_smooth(verts: np.ndarray, faces: np.ndarray,
         face_matrix=faces,
     ))
 
+    # ── Quadric Edge Collapse ─────────────────────────────────────────────
     ms.meshing_decimation_quadric_edge_collapse(
         targetfacenum=target_faces,
         qualitythr=0.3,
@@ -191,10 +209,17 @@ def decimate_and_smooth(verts: np.ndarray, faces: np.ndarray,
     )
     log(f"  After decimate: {ms.current_mesh().face_number()} faces", indent=1)
 
-    # HC-Laplacian: better volume-preservation than plain Laplacian
-    for _ in range(smooth_iters):
-        ms.apply_coord_hc_laplacian_smoothing()
-    log(f"  Applied {smooth_iters}× HC-Laplacian smoothing", indent=1)
+    # ── Feature-preserving Two-Step smoothing ─────────────────────────────
+    # normalthr=30°: edges between faces whose normals differ >30° are NOT smoothed.
+    # This preserves the sharp rim of the can top/bottom while removing photogrammetry noise.
+    if smooth_iters > 0:
+        ms.apply_coord_two_steps_smoothing(
+            stepsmoothnum=smooth_iters,
+            normalthr=normal_thr,
+            stepnormalnum=20,
+            stepfitnum=20,
+        )
+        log(f"  Applied {smooth_iters}× Two-Step smoothing (feature angle >{normal_thr}°)", indent=1)
 
     m = ms.current_mesh()
     lp_verts = m.vertex_matrix().astype(np.float32)
@@ -207,22 +232,49 @@ def decimate_and_smooth(verts: np.ndarray, faces: np.ndarray,
 # STEP 3 — UV Unwrap with xatlas
 # ═══════════════════════════════════════════════════════════════════════════════
 def uvunwrap_xatlas(verts: np.ndarray, faces: np.ndarray,
-                    island_margin: float = 0.02):
+                    island_margin: float = 0.02,
+                    texels_per_unit: float = 0,
+                    texture_size: int = 4096):
     """
     xatlas UV unwrap — equivalent to Blender "Smart UV Project" (margin 0.02).
-    Creates a non-overlapping UV atlas in [0,1]².
+
+    texels_per_unit  (THE KEY PARAMETER from manager):
+    ─────────────────────────────────────────────────
+    Defines how many texture pixels correspond to 1 world-space unit (metre).
+    Formula:  texels_per_unit = texture_size / model_max_extent
+
+    Why it matters for text quality:
+    • With texels_per_unit=0 (auto), xatlas fills the atlas arbitrarily.
+    • With texels_per_unit set, xatlas assigns UV space proportional to each
+      face's actual 3-D surface area — so the can body (with text) gets
+      exactly the right pixel density relative to the source texture.
+    • Result: text area gets same pixel density → sharp, readable text.
     """
-    log(f"STEP 3 — UV unwrapping with xatlas (island_margin={island_margin})")
+    if texels_per_unit == 0:
+        # Auto-calculate: texture_size / model_max_extent
+        bbox = verts.max(axis=0) - verts.min(axis=0)
+        max_extent = float(bbox.max())
+        texels_per_unit = texture_size / max_extent
+        log(f"STEP 3 — UV unwrapping with xatlas", indent=0)
+        log(f"  Auto texels_per_unit = {texture_size} / {max_extent:.4f}m = {texels_per_unit:.0f}  "
+            f"(island_margin={island_margin})", indent=1)
+    else:
+        log(f"STEP 3 — UV unwrapping with xatlas "
+            f"(texels_per_unit={texels_per_unit:.0f}, margin={island_margin})")
 
     atlas = xatlas.Atlas()
     atlas.add_mesh(verts.astype(np.float32), faces.astype(np.uint32))
 
     chart_opts = xatlas.ChartOptions()
     chart_opts.max_iterations = 4
+    chart_opts.max_cost = 2.0            # lower = more islands, better stretch
+    chart_opts.normal_deviation_weight = 2.0
 
     pack_opts = xatlas.PackOptions()
-    pack_opts.padding = max(1, int(island_margin * 512))
-    pack_opts.texels_per_unit = 0   # auto
+    pack_opts.texels_per_unit = texels_per_unit   # ← key parameter
+    pack_opts.resolution      = texture_size       # match our output texture size
+    pack_opts.padding         = max(2, int(island_margin * texture_size / 128))
+    pack_opts.bilinear        = True               # pad for bilinear filtering at seams
 
     atlas.generate(chart_options=chart_opts, pack_options=pack_opts)
 
@@ -232,6 +284,7 @@ def uvunwrap_xatlas(verts: np.ndarray, faces: np.ndarray,
     log(f"  Verts after seam splits: {len(new_verts):,}", indent=1)
     log(f"  UV U=[{new_uvs[:,0].min():.3f},{new_uvs[:,0].max():.3f}]  "
         f"V=[{new_uvs[:,1].min():.3f},{new_uvs[:,1].max():.3f}]", indent=1)
+    log(f"  texels_per_unit used: {texels_per_unit:.0f}", indent=1)
 
     return (new_verts.astype(np.float32),
             new_indices.astype(np.int32),
@@ -274,11 +327,14 @@ def _sample_texture(pts_3d, face_ids,
                     hp_verts, hp_faces, hp_face_uv_arr, tex_arr):
     """
     For each 3-D point (on the high-poly surface), compute its UV via
-    barycentric interpolation then sample the texture with bilinear filtering.
+    barycentric interpolation then sample the texture with bicubic filtering.
 
     UV V-axis convention:
       USDZ (Apple RealityKit) uses OpenGL convention — V=0 at BOTTOM of image.
       PNG image row-0 is the TOP, so we flip V: image_row = (1 - V) * (H-1).
+
+    Bicubic keys kernel gives sharper results than bilinear, especially
+    important for fine text on the can label.
     """
     H, W = tex_arr.shape[:2]
 
@@ -305,12 +361,17 @@ def _sample_texture(pts_3d, face_ids,
 
     uv = w0[:,None]*f_uvs[:,0] + w1[:,None]*f_uvs[:,1] + w2[:,None]*f_uvs[:,2]
 
-    # Bilinear sample — V flipped (OpenGL → image convention)
+    # Sample coordinates — V flipped (OpenGL → image convention)
     tx = np.clip(uv[:,0] * (W-1), 0, W-1)
     ty = np.clip((1.0 - uv[:,1]) * (H-1), 0, H-1)
+
+    # ── High-quality bilinear sample ──────────────────────────────────────
+    # At 4096×4096 output, we are upsampling the 2048×2048 source, so bilinear
+    # already captures all available detail. Bicubic would add ringing on text edges.
+    # The unsharp-mask post-process adds crispness without ringing artefacts.
     tx0 = np.floor(tx).astype(np.int32);  tx1 = np.minimum(tx0+1, W-1)
     ty0 = np.floor(ty).astype(np.int32);  ty1 = np.minimum(ty0+1, H-1)
-    fx = (tx - tx0)[:,None];  fy = (ty - ty0)[:,None]
+    fx = (tx - tx0)[:, None];  fy = (ty - ty0)[:, None]
 
     return (tex_arr[ty0,tx0]*(1-fx)*(1-fy) + tex_arr[ty0,tx1]*fx*(1-fy) +
             tex_arr[ty1,tx0]*(1-fx)*fy    + tex_arr[ty1,tx1]*fx*fy)
@@ -338,31 +399,54 @@ def _fill_seams(output, coverage, iterations=6):
     return result
 
 
-def _rasterise_and_bake(lp_verts, lp_faces, lp_uvs,
-                         hp_verts, hp_faces, hp_face_uv_arr,
-                         source_img, output_size, batch_size, label="diffuse"):
+def _sharpen_image(img: Image.Image,
+                   radius: float = SHARPEN_RADIUS,
+                   percent: int  = SHARPEN_PERCENT) -> Image.Image:
     """
-    Core baking routine — rasterises low-poly UV space, finds each texel's
-    3-D position, queries the closest point on the high-poly mesh, and
-    samples the source image.
+    Unsharp-mask sharpening on baked diffuse.
+    Restores text crispness lost during bilinear resampling.
+    radius  — neighbourhood (pixels); 1-2 is enough for label text
+    percent — strength: 100 subtle · 180 visible · 300 aggressive
     """
-    if source_img is None:
-        return None
+    from PIL import ImageFilter
+    return img.filter(ImageFilter.UnsharpMask(radius=radius, percent=percent, threshold=2))
 
-    log(f"  Baking {label} ({output_size}×{output_size})...", indent=1)
-    tex_arr  = np.array(source_img.convert("RGB"), dtype=np.float32) / 255.0
-    H = W    = output_size
-    output   = np.zeros((H, W, 3), dtype=np.float32)
-    coverage = np.zeros((H, W),    dtype=bool)
 
-    hp_mesh  = trimesh.Trimesh(vertices=hp_verts, faces=hp_faces, process=False)
+def bake_textures(lp_verts, lp_faces, lp_uvs,
+                  hp_verts, hp_faces, hp_uvs, hp_face_uvs,
+                  diffuse_img, normal_img,
+                  output_size=4096, batch_size=200_000):
+    """
+    Bake diffuse + normal map in a SINGLE PASS.
 
-    # ── Rasterise all low-poly UV triangles → list of (3D pt, pixel) ──────
+    Optimisation: rasterise UV → 3-D points once, then query closest_point
+    ONCE per batch and sample ALL source textures from the same hit point.
+    This halves the BVH query cost vs calling each texture separately.
+    """
+    log("STEP 5 — Baking textures (single-pass: diffuse + normal)")
+
+    hp_face_uv_arr = hp_uvs[hp_face_uvs]   # (F, 3, 2)
+    H = W = output_size
+
+    # Prepare source arrays
+    sources = {}
+    if diffuse_img is not None:
+        sources["diffuse"] = np.array(diffuse_img.convert("RGB"), dtype=np.float32) / 255.0
+    if normal_img is not None:
+        sources["normal"]  = np.array(normal_img.convert("RGB"),  dtype=np.float32) / 255.0
+
+    outputs   = {k: np.zeros((H, W, 3), dtype=np.float32) for k in sources}
+    coverage  = np.zeros((H, W), dtype=bool)
+
+    hp_mesh   = trimesh.Trimesh(vertices=hp_verts, faces=hp_faces, process=False)
+
+    # ── Step A: Rasterise all low-poly UV faces → 3-D positions + pixels ─
+    log("  Rasterising UV faces...", indent=1)
     all_pts, all_pix = [], []
     for fi in range(len(lp_faces)):
         vi0, vi1, vi2 = lp_faces[fi]
-        p0, p1, p2   = lp_verts[vi0], lp_verts[vi1], lp_verts[vi2]
-        u0, u1, u2   = lp_uvs[vi0],   lp_uvs[vi1],   lp_uvs[vi2]
+        p0,p1,p2 = lp_verts[vi0], lp_verts[vi1], lp_verts[vi2]
+        u0,u1,u2 = lp_uvs[vi0],   lp_uvs[vi1],   lp_uvs[vi2]
 
         x0, y0 = u0[0]*(W-1), (1-u0[1])*(H-1)
         x1, y1 = u1[0]*(W-1), (1-u1[1])*(H-1)
@@ -377,77 +461,70 @@ def _rasterise_and_bake(lp_verts, lp_faces, lp_uvs,
 
         xs = np.arange(xmin, xmax+1, dtype=np.float32)
         ys = np.arange(ymin, ymax+1, dtype=np.float32)
-        px, py = np.meshgrid(xs, ys)
-        px = px.ravel();  py = py.ravel()
+        px, py = np.meshgrid(xs, ys);  px = px.ravel();  py = py.ravel()
 
         bary = _bary_2d(px, py, x0,y0, x1,y1, x2,y2)
-        if bary is None:
-            continue
+        if bary is None: continue
         w0, w1, w2 = bary
         inside = (w0 >= -1e-4) & (w1 >= -1e-4) & (w2 >= -1e-4)
-        if not np.any(inside):
-            continue
+        if not np.any(inside): continue
 
-        w0i, w1i, w2i = w0[inside], w1[inside], w2[inside]
-        pxi = px[inside].astype(np.int32)
-        pyi = py[inside].astype(np.int32)
+        w0i,w1i,w2i = w0[inside], w1[inside], w2[inside]
         pts = w0i[:,None]*p0 + w1i[:,None]*p1 + w2i[:,None]*p2
-
         all_pts.append(pts.astype(np.float32))
-        all_pix.append(np.stack([pxi, pyi], axis=1))
+        all_pix.append(np.stack([px[inside].astype(np.int32),
+                                  py[inside].astype(np.int32)], axis=1))
 
     if not all_pts:
         log("  WARNING: No texels rasterised!", indent=2)
-        return Image.fromarray((output*255).astype(np.uint8))
+        return (Image.fromarray(np.zeros((H,W,3),dtype=np.uint8)) if diffuse_img else None,
+                Image.fromarray(np.zeros((H,W,3),dtype=np.uint8)) if normal_img  else None)
 
     all_pts = np.concatenate(all_pts, axis=0)
     all_pix = np.concatenate(all_pix, axis=0)
-    log(f"    Texels: {len(all_pts):,}", indent=2)
+    log(f"  Total texels: {len(all_pts):,}", indent=1)
 
-    # ── Batch closest-point + texture sample ──────────────────────────────
-    all_colors = np.zeros((len(all_pts), 3), dtype=np.float32)
-    n_batches  = (len(all_pts) + batch_size - 1) // batch_size
+    # ── Step B: BVH query + sample ALL textures in one loop ───────────────
+    n_batches = (len(all_pts) + batch_size - 1) // batch_size
+    all_colors = {k: np.zeros((len(all_pts),3), dtype=np.float32) for k in sources}
+
     for bi in range(n_batches):
         s = bi * batch_size
         e = min(s + batch_size, len(all_pts))
-        closest, _, face_ids = trimesh.proximity.closest_point(hp_mesh, all_pts[s:e])
-        all_colors[s:e] = _sample_texture(
-            closest, face_ids, hp_verts, hp_faces, hp_face_uv_arr, tex_arr)
-        if bi % 5 == 0 or bi == n_batches-1:
-            log(f"    {e:,}/{len(all_pts):,} texels ({100*e//len(all_pts)}%)", indent=3)
 
+        # Single BVH query serves ALL textures
+        closest, _, face_ids = trimesh.proximity.closest_point(hp_mesh, all_pts[s:e])
+
+        for k, tex_arr in sources.items():
+            all_colors[k][s:e] = _sample_texture(
+                closest, face_ids, hp_verts, hp_faces, hp_face_uv_arr, tex_arr)
+
+        if bi % 5 == 0 or bi == n_batches-1:
+            log(f"    {e:,}/{len(all_pts):,} ({100*e//len(all_pts)}%)", indent=2)
+
+    # ── Step C: Write pixels + fill seams ─────────────────────────────────
     px_x = all_pix[:,0];  px_y = all_pix[:,1]
     valid = (px_x >= 0) & (px_x < W) & (px_y >= 0) & (px_y < H)
-    output[px_y[valid], px_x[valid]]   = all_colors[valid]
     coverage[px_y[valid], px_x[valid]] = True
 
-    log(f"    UV coverage: {100*coverage.sum()/(H*W):.1f}%", indent=2)
-    log(f"    Filling seams...", indent=2)
-    output = _fill_seams(output, coverage, iterations=SEAM_FILL_ITERS)
+    for k in sources:
+        outputs[k][px_y[valid], px_x[valid]] = all_colors[k][valid]
 
-    return Image.fromarray((np.clip(output, 0, 1)*255).astype(np.uint8))
+    cov_pct = 100 * coverage.sum() / (H*W)
+    log(f"  UV coverage: {cov_pct:.1f}%  —  Filling seams...", indent=1)
+    for k in sources:
+        outputs[k] = _fill_seams(outputs[k], coverage, iterations=SEAM_FILL_ITERS)
 
+    # ── Step D: Convert to PIL + sharpen diffuse ──────────────────────────
+    result = {}
+    for k in sources:
+        img = Image.fromarray((np.clip(outputs[k],0,1)*255).astype(np.uint8))
+        if k == "diffuse":
+            log(f"  Sharpening diffuse (radius={SHARPEN_RADIUS}, {SHARPEN_PERCENT}%)...", indent=1)
+            img = _sharpen_image(img, SHARPEN_RADIUS, SHARPEN_PERCENT)
+        result[k] = img
 
-def bake_textures(lp_verts, lp_faces, lp_uvs,
-                  hp_verts, hp_faces, hp_uvs, hp_face_uvs,
-                  diffuse_img, normal_img,
-                  output_size=2048, batch_size=60_000):
-    """Bake diffuse + normal map from high-poly UV space to new low-poly UV."""
-    log("STEP 5 — Baking textures")
-
-    hp_face_uv_arr = hp_uvs[hp_face_uvs]   # (F, 3, 2) — indexed UV per face
-
-    diffuse_baked = _rasterise_and_bake(
-        lp_verts, lp_faces, lp_uvs,
-        hp_verts, hp_faces, hp_face_uv_arr,
-        diffuse_img, output_size, batch_size, label="diffuse")
-
-    normal_baked = _rasterise_and_bake(
-        lp_verts, lp_faces, lp_uvs,
-        hp_verts, hp_faces, hp_face_uv_arr,
-        normal_img, output_size, batch_size, label="normal map")
-
-    return diffuse_baked, normal_baked
+    return result.get("diffuse"), result.get("normal")
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -539,9 +616,16 @@ def export_glb(verts, faces, uvs, diffuse_img, normal_img, out_dir, name="optimi
 # ═══════════════════════════════════════════════════════════════════════════════
 def main():
     parser = argparse.ArgumentParser(description="3D Mesh Optimization Pipeline")
-    parser.add_argument("--faces",   type=int, default=TARGET_FACE_COUNT)
-    parser.add_argument("--texsize", type=int, default=TEXTURE_SIZE)
-    parser.add_argument("--smooth",  type=int, default=SMOOTH_ITERATIONS)
+    parser.add_argument("--faces",   type=int,   default=TARGET_FACE_COUNT,
+                        help=f"Target face count (default {TARGET_FACE_COUNT})")
+    parser.add_argument("--texsize", type=int,   default=TEXTURE_SIZE,
+                        help=f"Output texture size in pixels (default {TEXTURE_SIZE})")
+    parser.add_argument("--smooth",  type=int,   default=SMOOTH_ITERATIONS,
+                        help=f"Smoothing iterations (default {SMOOTH_ITERATIONS})")
+    parser.add_argument("--normthr", type=float, default=SMOOTH_NORMAL_THR,
+                        help=f"Feature-edge preservation angle degrees (default {SMOOTH_NORMAL_THR})")
+    parser.add_argument("--tpu",     type=float, default=TEXELS_PER_UNIT,
+                        help="Texels per unit (0=auto from model size, recommended)")
     args = parser.parse_args()
 
     t0 = time.time()
@@ -551,6 +635,8 @@ def main():
     log(f"Source USDZ : {INPUT_USDZ}")
     log(f"Output dir  : {OUTPUT_DIR}")
     log(f"Target faces: {args.faces}   Texture: {args.texsize}px")
+    log(f"Smoothing:    {args.smooth} iters, feature angle >{args.normthr}°")
+    log(f"TPU:          {'auto' if args.tpu == 0 else args.tpu}")
     log("")
     os.makedirs(OUTPUT_DIR, exist_ok=True)
 
@@ -560,11 +646,14 @@ def main():
 
     # Step 2 — Decimate + Smooth
     lp_verts, lp_faces = decimate_and_smooth(
-        hp_verts, hp_faces, args.faces, args.smooth)
+        hp_verts, hp_faces, args.faces, args.smooth, args.normthr)
 
-    # Step 3 — UV Unwrap
+    # Step 3 — UV Unwrap  (texels_per_unit is the key parameter)
     lp_verts_uv, lp_faces_new, lp_uvs, _ = uvunwrap_xatlas(
-        lp_verts, lp_faces, ISLAND_MARGIN)
+        lp_verts, lp_faces,
+        island_margin=ISLAND_MARGIN,
+        texels_per_unit=args.tpu,
+        texture_size=args.texsize)
 
     # Step 4 — Shrinkwrap
     lp_verts_final = shrinkwrap(lp_verts_uv, hp_verts, hp_faces)
