@@ -23,4 +23,4 @@ VERIFICATION IMAGES
 OPTIMIZED MESH
 --------------------------------------------------
   Faces:       3,000  (12% of original)
-  UV coverage: 47.1%
+  UV coverage: 92.4%
